@@ -212,8 +212,9 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/fireba
 import { getAuth, signInAnonymously, onAuthStateChanged }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
-  getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection,
-  onSnapshot, arrayUnion, arrayRemove, deleteField
+  initializeFirestore, getFirestore, persistentLocalCache, persistentMultipleTabManager,
+  doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection,
+  onSnapshot, arrayUnion, arrayRemove, deleteField, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 const $app = document.getElementById("app");
@@ -320,7 +321,14 @@ if (firebaseConfig.apiKey.startsWith("貼上")) {
 
 const fbApp = initializeApp(firebaseConfig);
 const auth = getAuth(fbApp);
-const db = getFirestore(fbApp);
+let db;
+try {
+  db = initializeFirestore(fbApp, {
+    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+  });
+} catch (e) {
+  db = getFirestore(fbApp);
+}
 
 // ═══════════ 常數與儲存 ═══════════
 const DEFAULT_COUPLE = ["主人", "小猗"];
@@ -378,6 +386,17 @@ function rememberTrip(tripCode, tripName, identity) {
   });
 }
 
+function forgetTrip(tripCode) {
+  const cur = loadStore();
+  const identities = { ...cur.identities };
+  delete identities[tripCode];
+  saveStore({
+    lastCode: cur.lastCode === tripCode ? "" : cur.lastCode,
+    identities,
+    recents: cur.recents.filter(r => r.code !== tripCode),
+  });
+}
+
 function getTripUrl(tripCode) {
   if (location.protocol === "file:") return "";
   return `${location.origin}${location.pathname}?trip=${encodeURIComponent(tripCode)}`;
@@ -417,6 +436,7 @@ let U = {
   tab: "expenses",
   showRates: false,
   editingId: "",
+  saving: false,
   desc: "",
   amount: "",
   currency: "TWD",
@@ -443,6 +463,9 @@ const members = () => meta?.members || [];
 const homeCur = () => meta?.homeCurrency || "TWD";
 const rates = () => meta?.rates || {};
 const rateOf = c => c === homeCur() ? 1 : (rates()[c] || 0);
+const expRate = e => (!e.currency || e.currency === homeCur())
+  ? 1
+  : (Number(rates()[e.currency]) || Number(e.rate) || 1);
 const tripRef = () => doc(db, "trips", code);
 const expCol = () => collection(db, "trips", code, "expenses");
 
@@ -460,6 +483,7 @@ function attachListeners() {
   detachListeners();
   unsubMeta = onSnapshot(tripRef(), snap => {
     if (!snap.exists()) {
+      forgetTrip(code);
       alert("這個帳本已被刪除。");
       leaveTrip();
       return;
@@ -488,7 +512,11 @@ function attachListeners() {
   unsubExp = onSnapshot(expCol(), snap => {
     expenses = snap.docs
       .map(d => ({ ...d.data(), _docId: d.id }))
-      .sort((a, b) => (b.id - a.id) || b._docId.localeCompare(a._docId));
+      .sort((a, b) =>
+        (b.dateISO || "").localeCompare(a.dateISO || "") ||
+        (b.id - a.id) ||
+        b._docId.localeCompare(a._docId)
+      );
     live = true; syncErr = false;
     refreshData(false);
   }, () => {
@@ -512,7 +540,7 @@ function calc() {
   let total = 0;
 
   for (const e of expenses) {
-    const rate = Number(e.rate) || 1;
+    const rate = expRate(e);
     const amt = Number(e.amount) || 0;
     const home = amt * rate;
     total += home;
@@ -697,6 +725,36 @@ const A = window.A = {
   leaveTrip() {
     if (confirm("要切換到其他帳本或回到大廳嗎？（這本的資料會保留在雲端）")) {
       leaveTrip();
+    }
+  },
+
+  removeRecent(c) {
+    forgetTrip(c);
+    render();
+    showToast("已從這台裝置的清單移除");
+  },
+
+  async deleteTrip() {
+    const name = meta?.tripName || code;
+    if (!confirm(`確定要永久刪除「${name} (#${code})」嗎？\n這本帳本與裡面所有花費都會從雲端永久刪除，無法復原！`)) return;
+    if (!confirm(`再次確認：真的要刪除「${name}」嗎？另一半的手機與電腦也會同步失去這本帳本。`)) return;
+    const targetCode = code;
+    try {
+      detachListeners();
+      const snap = await getDocs(collection(db, "trips", targetCode, "expenses"));
+      const refs = snap.docs.map(d => d.ref);
+      for (let i = 0; i < refs.length; i += 400) {
+        const batch = writeBatch(db);
+        for (const r of refs.slice(i, i + 400)) batch.delete(r);
+        await batch.commit();
+      }
+      await deleteDoc(doc(db, "trips", targetCode));
+      forgetTrip(targetCode);
+      leaveTrip();
+      showToast(`已永久刪除帳本「${name}」`);
+    } catch (e) {
+      attachListeners();
+      alert("刪除帳本失敗：" + (e.code || e.message));
     }
   },
 
@@ -886,14 +944,17 @@ const A = window.A = {
   },
 
   async saveExpense() {
+    if (U.saving) return;
     const v = validate();
     if (!v.ok) return;
+
+    const wasEditing = !!U.editingId;
+    const targetEditId = U.editingId;
     const dISO = U.dateISO || todayISO();
     const [, mm, dd] = dISO.split("-");
     const dateLabel = mm && dd ? `${Number(mm)}/${Number(dd)}` : new Date().toLocaleDateString("zh-TW", { month: "numeric", day: "numeric" });
-    const existing = U.editingId ? expenses.find(x => x._docId === U.editingId) : null;
+    const existing = wasEditing ? expenses.find(x => x._docId === targetEditId) : null;
 
-    // 編輯時若外幣與原帳目相同，沿用當時已設定或目前最新匯率
     const effectiveRate = rateOf(U.currency);
     const payload = {
       id: existing ? existing.id : Date.now(),
@@ -913,23 +974,53 @@ const A = window.A = {
       updatedAt: Date.now(),
     };
 
+    U.saving = true;
+    const btn = document.getElementById("add-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "儲存中⋯";
+    }
+
     try {
-      if (U.editingId) {
-        await updateDoc(doc(expCol(), U.editingId), payload);
-        showToast("已更新這筆花費！");
-      } else {
-        const docId = `${payload.id}-${Math.random().toString(36).slice(2, 6)}`;
-        await setDoc(doc(expCol(), docId), payload);
-        showToast("已記下一筆花費！");
+      const writeTask = wasEditing
+        ? updateDoc(doc(expCol(), targetEditId), payload)
+        : setDoc(doc(expCol(), `${payload.id}-${Math.random().toString(36).slice(2, 6)}`), payload);
+
+      // 若國外弱網或離線超過 1.5 秒，先交由本機快取佇列處理並解鎖表單，不卡住畫面
+      let timedOut = false;
+      const raceResult = await Promise.race([
+        writeTask.then(() => "ok"),
+        new Promise(resolve => setTimeout(() => { timedOut = true; resolve("queued"); }, 1500))
+      ]);
+
+      if (timedOut) {
+        writeTask.catch(() => showToast("⚠ 雲端同步失敗，請檢查網路或權限"));
       }
+
       U.editingId = "";
       U.desc = "";
       U.amount = "";
       U.customShares = {};
       U.splitMode = "equal";
-      render();
+
+      // 編輯舊帳完成後，將日期、付款人與分攤人還原為預設狀態
+      if (wasEditing) {
+        U.dateISO = todayISO();
+        U.payer = members().includes(myName) ? myName : (members()[0] || "");
+        U.sharers = [...members()];
+        U.sharersTouched = false;
+      }
+
+      if (raceResult === "queued") {
+        showToast(wasEditing ? "已暫存修改（恢復網路後自動同步）" : "已記下一筆（離線暫存，恢復網路自動同步）");
+      } else {
+        showToast(wasEditing ? "已更新這筆花費！" : "已記下一筆花費！");
+      }
     } catch (e) {
       alert("儲存失敗，請檢查網路或 Firebase 規則後再試一次。");
+    } finally {
+      U.saving = false;
+      render();
     }
   },
 
@@ -938,7 +1029,10 @@ const A = window.A = {
     if (!confirm(`確定要刪除「${e ? e.desc : "這筆帳目"}」嗎？刪除後兩人的畫面會同步移除。`)) return;
     try {
       if (U.editingId === docSnapId) A.cancelEdit();
-      await deleteDoc(doc(expCol(), docSnapId));
+      await Promise.race([
+        deleteDoc(doc(expCol(), docSnapId)),
+        new Promise(resolve => setTimeout(resolve, 1500))
+      ]);
       showToast("已刪除帳目");
     } catch (e) {
       alert("刪除失敗，請再試一次。");
@@ -956,9 +1050,11 @@ function enterTrip(c, name, tab, tripTitle) {
   U.screen = "trip";
   U.tab = tab || "expenses";
   U.payer = name;
+  U.dateISO = todayISO();
   U.sharers = [...DEFAULT_COUPLE];
   U.sharersTouched = false;
   U.editingId = "";
+  U.saving = false;
   U.lobbyBusy = false;
   meta = null;
   expenses = [];
@@ -986,6 +1082,7 @@ function leaveTrip() {
   U.lobbyCode = "";
   U.lobbyErr = "";
   U.editingId = "";
+  U.saving = false;
   U.sharers = [];
   U.sharersTouched = false;
   U.payer = "";
@@ -1072,7 +1169,7 @@ function refreshSyncbar() {
 function refreshHints() {
   const v = validate();
   const btn = document.getElementById("add-btn");
-  if (btn) btn.disabled = !v.ok;
+  if (btn) btn.disabled = !v.ok || U.saving;
 
   const amt = parseFloat(U.amount) || 0;
   const conv = document.getElementById("convert-hint");
@@ -1207,6 +1304,7 @@ function expListHtml() {
   }
   return expenses.map(e => {
     const foreign = e.currency && e.currency !== homeCur();
+    const curRate = expRate(e);
     const kind = roleKind(e.payer);
     const borderCls = kind === "otter" ? "by-otter" : kind === "collie" ? "by-collie" : "";
     const sharerText = e.splitMode === "custom"
@@ -1224,7 +1322,7 @@ function expListHtml() {
         </div>
         <div style="text-align:right;flex-shrink:0">
           <div class="num" style="font-weight:800;font-size:16px">${fmt(e.amount)} ${esc(e.currency || homeCur())}</div>
-          ${foreign ? `<div class="num" style="font-size:11.5px;color:var(--faint)">≈ ${fmt(e.amount * (e.rate || 1))} ${esc(homeCur())}</div>` : ""}
+          ${foreign ? `<div class="num" style="font-size:11.5px;color:var(--faint)">≈ ${fmt(e.amount * curRate)} ${esc(homeCur())}</div>` : ""}
         </div>
       </div>
       <div class="row" style="justify-content:space-between;margin-top:6px;font-size:12.5px;color:var(--muted)">
@@ -1377,10 +1475,13 @@ function render() {
         <div class="card">
           <div style="font-weight:700;margin-bottom:4px">📖 這台裝置最近開啟的帳本</div>
           ${st.recents.map(r => `
-            <button type="button" class="recent-item" data-action="openRecent" data-code="${esc(r.code)}">
-              <span><b>${esc(r.tripName)}</b></span>
-              <span class="num" style="font-size:12px;color:var(--teal);font-weight:700">#${esc(r.code)} →</span>
-            </button>`).join("")}
+            <div class="row" style="gap:6px;margin-top:8px">
+              <button type="button" class="recent-item" style="margin-top:0;flex:1" data-action="openRecent" data-code="${esc(r.code)}">
+                <span><b>${esc(r.tripName)}</b></span>
+                <span class="num" style="font-size:12px;color:var(--teal);font-weight:700">#${esc(r.code)} →</span>
+              </button>
+              <button type="button" class="icon-btn del" title="只從這台裝置的列表隱藏（不影響雲端）" aria-label="移除紀錄" data-action="removeRecent" data-code="${esc(r.code)}">×</button>
+            </div>`).join("")}
         </div>` : ""}
 
       <div class="card">
@@ -1482,7 +1583,15 @@ function render() {
         value="${esc(U.newMember)}" data-bind="newMember">
       <button type="button" class="btn" data-action="addMember">加入</button>
     </div>
-    <div id="member-list">${memberListHtml(bal)}</div>`;
+    <div id="member-list">${memberListHtml(bal)}</div>
+
+    <div class="card" style="margin-top:18px;border:1px solid #F2CBC2;background:#FFF9F8">
+      <div style="font-weight:700;color:var(--red);margin-bottom:4px">🗑️ 刪除這本帳本</div>
+      <div style="font-size:12px;color:var(--muted);line-height:1.5;margin-bottom:10px">
+        如果這趟旅遊已經結清不需要了，可以將整本帳本從雲端永久刪除，兩人的手機與電腦都會同步移除（刪除後無法復原）。
+      </div>
+      <button type="button" class="btn small" style="background:var(--red);color:#fff" data-action="deleteTrip">永久刪除「${esc(meta?.tripName || code)}」</button>
+    </div>`;
   }
 
   if (U.tab === "expenses") {
@@ -1562,8 +1671,8 @@ function render() {
           : `<div id="custom-inputs">${customInputsHtml(v)}</div>`}
       </div>
 
-      <button type="button" class="btn big ${U.editingId ? "amber" : ""}" id="add-btn" ${v.ok ? "" : "disabled"} data-action="saveExpense">
-        ${U.editingId ? "儲存修改" : "記一筆"}
+      <button type="button" class="btn big ${U.editingId ? "amber" : ""}" id="add-btn" ${v.ok && !U.saving ? "" : "disabled"} data-action="saveExpense">
+        ${U.saving ? "儲存中⋯" : (U.editingId ? "儲存修改" : "記一筆")}
       </button>
     </div>
 
@@ -1593,11 +1702,13 @@ $app.addEventListener("click", ev => {
     case "createTrip": A.createTrip(); break;
     case "joinTrip": A.joinTrip(); break;
     case "openRecent": A.openRecent(el.dataset.code); break;
+    case "removeRecent": A.removeRecent(el.dataset.code); break;
     case "pickIdentity": A.pickIdentity(el.dataset.member); break;
     case "backLobby": leaveTrip(); break;
     case "copyShareLink": A.copyShareLink(); break;
     case "copySettleText": A.copySettleText(); break;
     case "leaveTrip": A.leaveTrip(); break;
+    case "deleteTrip": A.deleteTrip(); break;
     case "quickSwitch":
       if (el.dataset.member) A.switchIdentity(el.dataset.member);
       break;
